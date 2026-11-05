@@ -13,10 +13,16 @@ else
   # Default values
   CI_REGISTRY_IMAGE=${CI_REGISTRY_IMAGE:-"registry.gitlab.com/linaro/kisscache"}
 
+  # Unshallow the git repository to allow git describe to work
+  git fetch --unshallow || true
+  VERSION=$(git describe)
+
   docker manifest create $CI_REGISTRY_IMAGE:latest $CI_REGISTRY_IMAGE/kisscache-amd64:latest $CI_REGISTRY_IMAGE/kisscache-arm64:latest
+  docker manifest create $CI_REGISTRY_IMAGE:$VERSION $CI_REGISTRY_IMAGE/kisscache-amd64:$VERSION $CI_REGISTRY_IMAGE/kisscache-arm64:$VERSION
   # Push only for tags or master
   if [ "$CI_COMMIT_REF_SLUG" = "master" -o -n "$CI_COMMIT_TAG" ]
   then
     docker manifest push $CI_REGISTRY_IMAGE:latest
+    docker manifest push $CI_REGISTRY_IMAGE:$VERSION
   fi
 fi

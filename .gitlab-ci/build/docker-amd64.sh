@@ -19,11 +19,12 @@ else
   # Unshallow the git repository to allow git describe to work
   git fetch --unshallow || true
   VERSION=$(git describe)
-  docker build -t $CI_REGISTRY_IMAGE:latest . --build-arg VERSION="$VERSION"
+  docker build -t $CI_REGISTRY_IMAGE:latest -t $CI_REGISTRY_IMAGE:$VERSION . --build-arg VERSION="$VERSION"
 
   # Push only for tags or master
   if [ "$CI_COMMIT_REF_SLUG" = "master" -o -n "$CI_COMMIT_TAG" ]
   then
     docker push $CI_REGISTRY_IMAGE:latest
+    docker push $CI_REGISTRY_IMAGE:$VERSION
   fi
 fi
