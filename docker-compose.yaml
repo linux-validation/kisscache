@@ -41,6 +41,7 @@ services:
 
   nginx:
     image: ${KC_IMAGE}
+    user: root
     volumes:
     - cache:/var/cache/kiss-cache/
     - ./share/nginx.conf:/etc/nginx/kiss-cache.conf:ro
