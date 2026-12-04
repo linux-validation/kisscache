@@ -46,7 +46,9 @@ services:
     - cache:/var/cache/kiss-cache/
     - ./share/nginx.conf:/etc/nginx/kiss-cache.conf:ro
     depends_on:
-    - web
+      web:
+        condition: service_started
+        restart: true
     environment:
       SERVICE: nginx
     ports:
