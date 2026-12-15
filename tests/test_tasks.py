@@ -9,8 +9,11 @@
 
 from datetime import timedelta
 import logging
+import pytest
 import requests
 
+from celery.exceptions import Retry
+from django.db import OperationalError
 from django.utils import timezone
 
 from kiss_cache.__about__ import __version__
@@ -256,6 +259,7 @@ def test_expire(caplog, db, mocker, settings, tmpdir):
     caplog.set_level(logging.DEBUG)
     settings.DOWNLOAD_PATH = str(tmpdir)
     settings.RESOURCE_QUOTA = 60
+    settings.RESOURCE_SCHEDULED_TIMEOUT = 2 * 24 * 3600
 
     res = Resource.objects.create(
         url="https://example.com/rootfs.xz", content_length=10, status_code=200
@@ -329,3 +333,37 @@ def test_expire(caplog, db, mocker, settings, tmpdir):
         ("kiss_cache.tasks", 20, "* Usage: 70\xa0bytes"),
         ("kiss_cache.tasks", 20, "done"),
     ]
+
+
+def test_fetch_db_error(db, mocker):
+    mocker.patch(
+        "kiss_cache.models.Resource.objects.get",
+        side_effect=OperationalError("too many clients already"),
+    )
+    with pytest.raises(Retry):
+        fetch.apply(args=("https://example.com",), throw=True)
+
+
+def test_expire_stale_scheduled(caplog, db, mocker, settings, tmpdir):
+    now = timezone.now()
+    mocker.patch("django.utils.timezone.now", lambda: now)
+    settings.DOWNLOAD_PATH = str(tmpdir)
+    settings.RESOURCE_SCHEDULED_TIMEOUT = 3600
+
+    res = Resource.objects.create(url="https://example.com/stale")
+    res.created_at = now - timedelta(seconds=3601)
+    res.save()
+    Resource.objects.create(url="https://example.com/fresh")
+
+    expire()
+
+    assert Resource.objects.filter(url="https://example.com/stale").count() == 0
+    assert (
+        Resource.objects.get(url="https://example.com/fresh").state
+        == Resource.STATE_SCHEDULED
+    )
+    assert (
+        "kiss_cache.tasks",
+        30,
+        "Failing stale scheduled resource 'https://example.com/stale'",
+    ) in caplog.record_tuples

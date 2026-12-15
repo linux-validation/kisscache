@@ -279,9 +279,13 @@ def api_fetch(request, filename=None):
             Resource.objects.filter(pk=res.pk).update(ttl=ttl)
 
     # Wait for the task to start
-    # TODO: add timeout
+    deadline = time.monotonic() + settings.FETCH_SCHEDULED_TIMEOUT
     res.refresh_from_db()
     while res.state == Resource.STATE_SCHEDULED:
+        if time.monotonic() >= deadline:
+            response = HttpResponseServieUnavailable("Download not started yet")
+            response["Retry-After"] = "10"
+            return response
         time.sleep(1)
         res.refresh_from_db()
 
