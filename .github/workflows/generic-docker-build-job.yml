@@ -21,6 +21,7 @@ jobs:
       env:
         DOCKER_DRIVER: overlay2
         DOCKER_BUILDKIT: 1
+        BUILDX_NO_DEFAULT_ATTESTATIONS: 1
     services:
       dind:
         image: docker:24-dind
