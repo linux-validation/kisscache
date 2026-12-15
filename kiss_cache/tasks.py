@@ -18,6 +18,7 @@ from celery import shared_task
 from celery.utils.log import get_task_logger
 
 from django.conf import settings
+from django.db import OperationalError
 from django.template.defaultfilters import filesizeformat
 from django.utils import timezone
 
@@ -31,8 +32,8 @@ logging.getLogger("requests").setLevel(logging.WARNING)
 LOG = get_task_logger(__name__)
 
 
-@shared_task(ignore_result=True)
-def fetch(url, extra_headers=None):
+@shared_task(bind=True, ignore_result=True)
+def fetch(self, url, extra_headers=None):
     # TODO: should the resource be removed from the db if an exception is
     # raised (instead of setting a 50x status_code?)
     if extra_headers is None:
@@ -47,6 +48,11 @@ def fetch(url, extra_headers=None):
     except Resource.DoesNotExist:
         LOG.error("Resource db object does not exist for '%s'", url)
         return
+    except OperationalError as exc:
+        # The database is unreachable or out of connections: retry later
+        # rather than leaving the resource scheduled forever.
+        LOG.error("Unable to reach the database for '%s'", url)
+        raise self.retry(exc=exc, countdown=5, max_retries=12)
 
     # Create the directory
     try:
@@ -229,6 +235,17 @@ def fetch(url, extra_headers=None):
 
 @shared_task(ignore_result=True)
 def expire():
+    # A fetch task that died before starting leaves its resource scheduled
+    # forever: mark it as failed so it is removed below.
+    stale = timezone.now() - timedelta(seconds=settings.RESOURCE_SCHEDULED_TIMEOUT)
+    for res in Resource.objects.filter(
+        state=Resource.STATE_SCHEDULED, created_at__lt=stale
+    ):
+        LOG.warning("Failing stale scheduled resource '%s'", res.url)
+        Resource.objects.filter(pk=res.pk, state=Resource.STATE_SCHEDULED).update(
+            state=Resource.STATE_FINISHED, status_code=504
+        )
+
     LOG.info("Removing failed resources")
     query = Resource.objects.filter(state=Resource.STATE_FINISHED)
     for res in query.exclude(status_code=200):

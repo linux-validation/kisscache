@@ -63,6 +63,13 @@ RESOURCE_QUOTA_AUTO_CLEAN_DELAY = 3600
 # Partial download retries
 RESOURCE_PARTIAL_DOWLOAD_RETRIES = 10
 
+# How long a client waits for a scheduled download to start before getting a
+# 503. Keep it below the reverse proxy read timeout.
+FETCH_SCHEDULED_TIMEOUT = 45
+
+# Resources still scheduled after N seconds are marked as failed by expire()
+RESOURCE_SCHEDULED_TIMEOUT = 3600
+
 # Use the apache2 xsendfile module
 USE_XSENDFILE = True
 # xsendfile backend ("nginx" or "apache2")

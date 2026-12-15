@@ -458,3 +458,14 @@ def test_api_status(client, db):
     assert data["statistics_requests"] == 0
     assert data["version"] == __version__
     assert "timestamp" in data
+
+
+def test_api_fetch_scheduled_timeout(client, db, mocker, settings):
+    URL = "https://example.com"
+    settings.FETCH_SCHEDULED_TIMEOUT = 0
+    mocker.patch("kiss_cache.tasks.fetch.delay")
+
+    ret = client.get(f"{reverse('api.fetch')}?url={URL}")
+    assert ret.status_code == 503
+    assert ret["Retry-After"] == "10"
+    assert Resource.objects.get(url=URL).state == Resource.STATE_SCHEDULED
