@@ -8,6 +8,7 @@
 
 from datetime import timedelta
 import logging
+import os
 import pytest
 import requests
 
@@ -365,4 +366,47 @@ def test_expire_stale_scheduled(caplog, db, mocker, settings, tmpdir):
         "kiss_cache.tasks",
         30,
         "Failing stale scheduled resource 'https://example.com/stale'",
+    ) in caplog.record_tuples
+
+
+def test_expire_stalled_downloading(caplog, db, mocker, settings, tmpdir):
+    now = timezone.now()
+    mocker.patch("django.utils.timezone.now", lambda: now)
+    settings.DOWNLOAD_PATH = str(tmpdir)
+    settings.RESOURCE_DOWNLOADING_TIMEOUT = 3600
+
+    stalled = Resource.objects.create(
+        url="https://example.com/stalled", state=Resource.STATE_DOWNLOADING
+    )
+    (tmpdir / stalled.path).dirpath().ensure(dir=True)
+    (tmpdir / stalled.path).write("partial")
+    old = (now - timedelta(seconds=3601)).timestamp()
+    os.utime(stalled.fullpath, (old, old))
+
+    active = Resource.objects.create(
+        url="https://example.com/active", state=Resource.STATE_DOWNLOADING
+    )
+    (tmpdir / active.path).dirpath().ensure(dir=True)
+    (tmpdir / active.path).write("partial")
+    os.utime(active.fullpath, (now.timestamp(), now.timestamp()))
+
+    # No file yet: fall back to the creation date
+    missing = Resource.objects.create(
+        url="https://example.com/missing", state=Resource.STATE_DOWNLOADING
+    )
+    missing.created_at = now - timedelta(seconds=3601)
+    missing.save()
+
+    expire()
+
+    assert Resource.objects.filter(url="https://example.com/stalled").count() == 0
+    assert Resource.objects.filter(url="https://example.com/missing").count() == 0
+    assert (
+        Resource.objects.get(url="https://example.com/active").state
+        == Resource.STATE_DOWNLOADING
+    )
+    assert (
+        "kiss_cache.tasks",
+        30,
+        "Failing stalled downloading resource 'https://example.com/stalled'",
     ) in caplog.record_tuples

@@ -26,7 +26,6 @@ from kiss_cache.__about__ import __version__
 from kiss_cache.models import Resource, Statistic
 from kiss_cache.utils import requests_retry
 
-
 # Setup the loggers
 logging.getLogger("requests").setLevel(logging.WARNING)
 LOG = get_task_logger(__name__)
@@ -243,6 +242,22 @@ def expire():
     ):
         LOG.warning("Failing stale scheduled resource '%s'", res.url)
         Resource.objects.filter(pk=res.pk, state=Resource.STATE_SCHEDULED).update(
+            state=Resource.STATE_FINISHED, status_code=504
+        )
+
+    # A fetch task killed while downloading (worker restart, OOM...) leaves its
+    # resource downloading forever and clients would wait for data that never
+    # comes: fail it once the partial file has not grown for a while.
+    stalled = timezone.now().timestamp() - settings.RESOURCE_DOWNLOADING_TIMEOUT
+    for res in Resource.objects.filter(state=Resource.STATE_DOWNLOADING):
+        try:
+            last_write = pathlib.Path(res.fullpath).stat().st_mtime
+        except OSError:
+            last_write = res.created_at.timestamp()
+        if last_write >= stalled:
+            continue
+        LOG.warning("Failing stalled downloading resource '%s'", res.url)
+        Resource.objects.filter(pk=res.pk, state=Resource.STATE_DOWNLOADING).update(
             state=Resource.STATE_FINISHED, status_code=504
         )
 

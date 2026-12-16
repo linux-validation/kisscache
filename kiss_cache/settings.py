@@ -70,6 +70,10 @@ FETCH_SCHEDULED_TIMEOUT = 45
 # Resources still scheduled after N seconds are marked as failed by expire()
 RESOURCE_SCHEDULED_TIMEOUT = 3600
 
+# Resources still downloading after N seconds without any progress are marked
+# as failed by expire()
+RESOURCE_DOWNLOADING_TIMEOUT = 3600
+
 # Use the apache2 xsendfile module
 USE_XSENDFILE = True
 # xsendfile backend ("nginx" or "apache2")
