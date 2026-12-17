@@ -44,5 +44,6 @@ jobs:
           CI_REGISTRY: ghcr.io
       - run: ./.gitlab-ci/publish/docker-multiarch.sh
         env:
-          CI_REGISTRY_OVERRIDE: ghcr.io/${{ github.repository }}/kisscache-${{ github.ref_name }}
-          CI_COMMIT_TAG: ${{ github.ref_name }}
+          CI_REGISTRY_OVERRIDE: ghcr.io/${{ github.repository }}/kisscache-qualcomm
+          # Only publish from the qualcomm branch and tags
+          CI_COMMIT_TAG: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/qualcomm' || startsWith(github.ref, 'refs/tags/')) && 'yes' || '' }}
