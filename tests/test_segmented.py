@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import errno
 import hashlib
 import http.server
 import os
@@ -30,6 +31,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         srv = self.server
         rng = self.headers.get("Range")
         srv.requests.append((rng, self.headers.get("If-Range")))
+        if srv.hook and srv.hook(self, rng):
+            return
         first, last = 0, len(DATA) - 1
         status = 200
         m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng or "")
@@ -43,8 +46,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 last = min(int(m.group(2)), last)
         body = DATA[first : last + 1]
         self.send_response(status)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("ETag", srv.etag)
+        if srv.no_length:
+            self.close_connection = True
+        else:
+            self.send_header("Content-Length", str(len(body)))
+        if srv.etag:
+            self.send_header("ETag", srv.etag)
+        if srv.encoding:
+            self.send_header("Content-Encoding", srv.encoding)
         if status == 206:
             cr_first = first + srv.shift
             self.send_header(
@@ -86,6 +95,9 @@ def server():
     srv.drop_at = None
     srv.drop_full = False
     srv.delay = 0
+    srv.hook = None
+    srv.no_length = False
+    srv.encoding = None
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     srv.url = f"http://127.0.0.1:{srv.server_address[1]}/image.bin"
@@ -296,3 +308,220 @@ def test_fetch_resume_wrong_content_range(db, segmented, server):
     fetch(server.url)
     res.refresh_from_db()
     assert res.status_code == 502
+
+
+def reply(handler, status, body=b"", headers=None):
+    handler.send_response(status)
+    handler.send_header("Content-Length", str(len(body)))
+    for name, value in (headers or {}).items():
+        handler.send_header(name, value)
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def fail_ranges(status, times):
+    """Answer the first `times` ranges after the probe with `status`"""
+    left = [times]
+
+    def hook(handler, rng):
+        if rng and rng != "bytes=0-0" and left[0] > 0:
+            left[0] -= 1
+            reply(handler, status, headers={"Retry-After": "0"})
+            return True
+        return False
+
+    return hook
+
+
+@pytest.mark.parametrize("status", [429, 500, 503])
+def test_fetch_segmented_transient_error(db, segmented, server, status):
+    # urllib3 retries the status codes in the forcelist
+    segmented.DOWNLOAD_RETRY = 3
+    server.hook = fail_ranges(status, 2)
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+
+
+@pytest.mark.parametrize("status", [403, 404, 500, 503])
+def test_fetch_segmented_persistent_error(db, segmented, server, status):
+    # Ranges keep failing: the resource fails, with no partial file served
+    segmented.DOWNLOAD_RETRY = 1
+    segmented.RESOURCE_PARTIAL_DOWLOAD_RETRIES = 2
+    server.hook = fail_ranges(status, 10**6)
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.state == Resource.STATE_FINISHED
+    assert res.status_code in (502, 504)
+    assert res.downloaded_bytes < len(DATA)
+
+
+def test_fetch_segmented_stalled_range(db, segmented, server):
+    # A range that sends its headers and then nothing hits the read timeout
+    # and is requested again
+    segmented.DOWNLOAD_TIMEOUT = 0.5
+    stalled = [False]
+
+    def hook(handler, rng):
+        if rng and rng != "bytes=0-0" and not stalled[0]:
+            stalled[0] = True
+            first, last = (int(v) for v in rng[6:].split("-"))
+            handler.send_response(206)
+            handler.send_header("Content-Length", str(last - first + 1))
+            handler.send_header("Content-Range", f"bytes {first}-{last}/{len(DATA)}")
+            handler.end_headers()
+            handler.wfile.flush()
+            time.sleep(2)
+            return True
+        return False
+
+    server.hook = hook
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+
+
+def test_fetch_segmented_disk_full(db, segmented, server, mocker):
+    calls = [0]
+    pwrite = os.pwrite
+
+    def full(fd, data, offset):
+        calls[0] += 1
+        if calls[0] > 3:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return pwrite(fd, data, offset)
+
+    mocker.patch("kiss_cache.tasks.os.pwrite", full)
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.state == Resource.STATE_FINISHED
+    assert res.status_code == 504
+    assert res.downloaded_bytes < len(DATA)
+
+
+def test_fetch_segmented_redirect(db, segmented, server):
+    # Every request is redirected, as with presigned S3 urls
+    def hook(handler, rng):
+        if handler.path == "/image.bin":
+            reply(handler, 302, headers={"Location": "/real/image.bin"})
+            return True
+        return False
+
+    server.hook = hook
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes == len(DATA)
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+
+
+def test_fetch_no_validator(db, segmented, server):
+    # Without ETag or Last-Modified a change could not be detected
+    server.etag = None
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes is None
+    assert ranges(server) == []
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+
+
+def test_fetch_last_modified_validator(db, segmented, server):
+    server.etag = None
+    orig = Handler.end_headers
+
+    def end_headers(self):
+        self.send_header("Last-Modified", "Wed, 23 Dec 2026 10:00:00 GMT")
+        orig(self)
+
+    Handler.end_headers = end_headers
+    try:
+        res = Resource.objects.create(url=server.url)
+        fetch(server.url)
+    finally:
+        Handler.end_headers = orig
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes == len(DATA)
+    assert server.requests[1] == ("bytes=0-0", "Wed, 23 Dec 2026 10:00:00 GMT")
+
+
+def test_fetch_no_content_length(db, segmented, server):
+    server.no_length = True
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes is None
+    assert ranges(server) == []
+    assert res.content_length == len(DATA)
+
+
+def test_fetch_encoded(db, segmented, server):
+    # Range offsets apply to the encoded body: never segment it
+    server.encoding = "br"
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.downloaded_bytes is None
+    assert ranges(server) == []
+
+
+def test_fetch_probe_wrong_total(db, segmented, server):
+    # The probe claims another total length: keep a single stream
+    def hook(handler, rng):
+        if rng == "bytes=0-0":
+            reply(
+                handler,
+                206,
+                DATA[:1],
+                {"ETag": ETAG, "Content-Range": f"bytes 0-0/{len(DATA) + 1}"},
+            )
+            return True
+        return False
+
+    server.hook = hook
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes is None
+    assert ranges(server) == ["bytes=0-0"]
+
+
+@pytest.mark.parametrize("delta,segmented_expected", [(-1, False), (0, True)])
+def test_fetch_threshold(db, segmented, server, delta, segmented_expected):
+    segmented.DOWNLOAD_SEGMENTED_MIN_SIZE = len(DATA) - delta
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert (res.downloaded_bytes is not None) is segmented_expected
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+
+
+def test_stream_client_disconnects(transactional_db, segmented, server):
+    # A client going away mid-stream does not disturb the download
+    server.delay = 0.2
+    res = Resource.objects.create(url=server.url)
+    t = threading.Thread(target=fetch, args=(server.url,))
+    t.start()
+    deadline = time.monotonic() + 10
+    while res.downloaded_bytes in (None, 0) and time.monotonic() < deadline:
+        time.sleep(0.01)
+        res.refresh_from_db()
+    it = res.stream()
+    assert next(it)
+    it.close()
+    t.join()
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()

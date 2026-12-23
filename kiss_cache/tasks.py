@@ -406,6 +406,13 @@ def download(res, url, extra_headers, stats):
                 validator = if_range(req.headers)
 
                 workers = segments_count(res.content_length)
+                # Without a validator a remote change between two ranges could
+                # not be detected, and range offsets are meaningless on an
+                # encoded body: keep a single stream then.
+                encoding = req.headers.get("Content-Encoding", "identity").lower()
+                if workers > 1 and (not validator or encoding != "identity"):
+                    LOG.info("Not segmenting: no validator or encoded content")
+                    workers = 1
                 if workers > 1 and probe_range(
                     res.url, headers, validator, res.content_length
                 ):
