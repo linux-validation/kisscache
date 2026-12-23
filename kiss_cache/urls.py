@@ -11,7 +11,6 @@ from django.urls import path
 
 from kiss_cache import views
 
-
 urlpatterns = [
     path("", views.index, name="home"),
     path("help/", views.help, name="help"),
@@ -64,9 +63,11 @@ urlpatterns = [
         name="resources.failures",
     ),
     path("statistics/", views.statistics, name="statistics"),
+    path("statistics/speeds/", views.speeds, name="statistics.speeds"),
     path("api/v1/health/", views.api_health, name="api.health"),
     path("api/v1/fetch", views.api_fetch, name="api.fetch"),
     path("api/v1/fetch/<str:filename>", views.api_fetch, name="api.fetch_by_filename"),
     path("api/v1/delete", views.api_delete, name="api.delete"),
     path("api/v1/status/", views.api_status, name="api.status"),
+    path("api/v1/stats/speeds/", views.api_stats_speeds, name="api.stats.speeds"),
 ]

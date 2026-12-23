@@ -7,9 +7,11 @@
 #
 # SPDX-License-Identifier: MIT
 
+from collections import defaultdict
 import contextlib
 from datetime import timedelta
 import pathlib
+import statistics as stats
 import time
 
 from django.core.paginator import EmptyPage, PageNotAnInteger, Paginator
@@ -31,7 +33,7 @@ from django.utils import timezone
 from django.views.decorators.http import require_safe
 
 from kiss_cache.__about__ import __version__
-from kiss_cache.models import Resource, Statistic
+from kiss_cache.models import FetchLog, Resource, Statistic
 from kiss_cache.tasks import fetch
 from kiss_cache.utils import (
     check_client_ip,
@@ -115,6 +117,97 @@ def statistics(request):
             "statistics_upload": Statistic.upload(),
             "statistics_requests": Statistic.requests(),
         },
+    )
+
+
+def summarize(speeds):
+    """Count and p10/median/p90 of a list of speeds"""
+    if not speeds:
+        return {"count": 0, "p10": None, "median": None, "p90": None}
+    if len(speeds) == 1:
+        p10 = p90 = speeds[0]
+    else:
+        deciles = stats.quantiles(speeds, n=10, method="inclusive")
+        p10, p90 = deciles[0], deciles[-1]
+    return {
+        "count": len(speeds),
+        "p10": round(p10, 2),
+        "median": round(stats.median(speeds), 2),
+        "p90": round(p90, 2),
+    }
+
+
+def speed_stats(days):
+    """Origin download speeds (MiB/s) over the last days, per origin"""
+    since = timezone.now() - timedelta(days=days)
+    origins = {}
+    for entry in FetchLog.objects.filter(started_at__gte=since).order_by("started_at"):
+        data = origins.setdefault(
+            entry.origin,
+            {
+                "fetches": 0,
+                "failures": 0,
+                "bytes": 0,
+                "speeds": [],
+                "by_day": defaultdict(list),
+                "by_hour": defaultdict(list),
+            },
+        )
+        data["fetches"] += 1
+        if entry.status_code != 200:
+            data["failures"] += 1
+            continue
+        data["bytes"] += entry.size
+        if entry.size < settings.FETCH_STATS_MIN_SIZE or entry.duration <= 0:
+            continue
+        speed = entry.speed
+        data["speeds"].append(speed)
+        data["by_day"][entry.started_at.date().isoformat()].append(speed)
+        data["by_hour"][entry.started_at.hour].append(speed)
+
+    return {
+        "days": days,
+        "since": since,
+        "min_size": settings.FETCH_STATS_MIN_SIZE,
+        "unit": "MiB/s",
+        "origins": {
+            origin: {
+                "fetches": data["fetches"],
+                "failures": data["failures"],
+                "bytes": data["bytes"],
+                **summarize(data["speeds"]),
+                "by_day": {k: summarize(v) for k, v in sorted(data["by_day"].items())},
+                "by_hour": {
+                    k: summarize(v) for k, v in sorted(data["by_hour"].items())
+                },
+            }
+            for origin, data in sorted(origins.items())
+        },
+    }
+
+
+def stats_days(request):
+    try:
+        days = int(request.GET.get("days", 14))
+    except ValueError:
+        days = 14
+    return min(max(days, 1), settings.FETCH_LOG_RETENTION_DAYS)
+
+
+def speeds(request):
+    data = speed_stats(stats_days(request))
+    # Scale the bars on the fastest p90
+    top = max(
+        [o["p90"] for o in data["origins"].values() if o["p90"] is not None] or [1]
+    )
+    for origin in data["origins"].values():
+        for group in ("by_day", "by_hour"):
+            for summary in origin[group].values():
+                summary["width"] = round((summary["median"] or 0) / top * 100)
+    return render(
+        request,
+        "kiss_cache/speeds.html",
+        {"data": data, "days_choices": [1, 7, 14, 30, 90]},
     )
 
 
@@ -367,3 +460,8 @@ def api_status(request):
             "version": __version__,
         }
     )
+
+
+@require_safe
+def api_stats_speeds(request):
+    return JsonResponse(speed_stats(stats_days(request)))

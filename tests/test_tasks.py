@@ -18,7 +18,7 @@ from django.db import OperationalError
 from django.utils import timezone
 
 from kiss_cache.__about__ import __version__
-from kiss_cache.models import Resource, Statistic
+from kiss_cache.models import FetchLog, Resource, Statistic
 from kiss_cache.tasks import expire, fetch
 
 
@@ -79,6 +79,11 @@ def test_fetch(caplog, db, mocker, settings, tmpdir):
         ("kiss_cache.tasks", 20, "progress  90% (0MB)"),
         ("kiss_cache.tasks", 20, "progress 100% (0MB)"),
         ("kiss_cache.tasks", 20, "0MB downloaded in 0.00s (0.00MB/s)"),
+        (
+            "kiss_cache.tasks",
+            20,
+            "fetch origin=example.com status=200 size=10 duration=0.00 first_byte=0.00 attempts=1 speed=0.00",
+        ),
     ]
 
 
@@ -129,6 +134,11 @@ def test_fetch_no_content_length(caplog, db, mocker, settings, tmpdir):
     assert caplog.record_tuples == [
         ("kiss_cache.tasks", 20, "Fetching 'https://example.com'"),
         ("kiss_cache.tasks", 20, "0MB downloaded in 0.00s (0.00MB/s)"),
+        (
+            "kiss_cache.tasks",
+            20,
+            "fetch origin=example.com status=200 size=10 duration=0.00 first_byte=0.00 attempts=1 speed=0.00",
+        ),
     ]
 
 
@@ -175,7 +185,13 @@ def test_fetch_errors(caplog, db, mocker, settings, tmpdir):
             "Unable to create the directory '/var/cache/kiss-cache/10/0680ad546ce6a577f42f52df33b4cfdca756859e664b8d7de329b150d09ce9'",
         ),
         ("kiss_cache.tasks", 40, "Permission denied"),
+        (
+            "kiss_cache.tasks",
+            20,
+            "fetch origin=example.com status=500 size=0 duration=0.00 first_byte=- attempts=0 speed=0.00",
+        ),
     ]
+    assert FetchLog.objects.count() == 1
 
 
 def test_fetch_errors_2(caplog, db, mocker, settings, tmpdir):
@@ -210,6 +226,11 @@ def test_fetch_errors_2(caplog, db, mocker, settings, tmpdir):
         ("kiss_cache.tasks", 20, "Fetching 'https://example.com'"),
         ("kiss_cache.tasks", 40, "Unable to connect to 'https://example.com'"),
         ("kiss_cache.tasks", 40, "Unable to download 'https://example.com'"),
+        (
+            "kiss_cache.tasks",
+            20,
+            "fetch origin=example.com status=502 size=0 duration=0.00 first_byte=- attempts=1 speed=0.00",
+        ),
     ]
 
 
@@ -250,6 +271,11 @@ def test_fetch_errors_3(caplog, db, mocker, settings, tmpdir):
     assert caplog.record_tuples == [
         ("kiss_cache.tasks", 20, "Fetching 'https://example.com'"),
         ("kiss_cache.tasks", 40, "'https://example.com' returned 404"),
+        (
+            "kiss_cache.tasks",
+            20,
+            "fetch origin=example.com status=404 size=0 duration=0.00 first_byte=0.00 attempts=1 speed=0.00",
+        ),
     ]
 
 
@@ -411,3 +437,74 @@ def test_expire_stalled_downloading(caplog, db, mocker, settings, tmpdir):
         30,
         "Failing stalled downloading resource 'https://example.com/stalled'",
     ) in caplog.record_tuples
+
+
+def test_fetch_log(db, mocker, settings, tmpdir):
+    settings.DOWNLOAD_PATH = str(tmpdir)
+    Resource.objects.create(url="https://example.com/artifacts/file.img?token=x")
+
+    class Response:
+        def __init__(self, status_code, headers, data, reset):
+            self.reset = reset
+            self.status_code = status_code
+            self.headers = headers
+            self.data = data
+
+        def iter_content(self, chunk_size, decode_unicode):
+            yield from self.data
+            if self.reset:
+                raise requests.ConnectionError("reset")
+
+        def close(self):
+            pass
+
+    responses = [
+        Response(200, {"Content-Length": 10}, [b"hello"], True),
+        Response(206, {"Content-Length": 5}, [b" worl"], False),
+    ]
+
+    class RequestRetry:
+        def get(self, url, stream, headers, timeout):
+            return responses.pop(0)
+
+    clock = iter(range(100))
+    mocker.patch("kiss_cache.tasks.requests_retry", RequestRetry)
+    mocker.patch("kiss_cache.tasks.time.time", lambda: next(clock))
+    mocker.patch("kiss_cache.tasks.time.sleep")
+
+    fetch("https://example.com/artifacts/file.img?token=x")
+    entry = FetchLog.objects.get()
+    assert entry.origin == "example.com/artifacts"
+    assert entry.status_code == 200
+    assert entry.size == 10
+    assert entry.attempts == 2
+    assert entry.first_byte == 1
+    assert entry.duration > 0
+
+
+def test_fetch_log_db_error(caplog, db, mocker):
+    Resource.objects.create(url="https://example.com")
+    mocker.patch("kiss_cache.tasks.download")
+    mocker.patch(
+        "kiss_cache.models.FetchLog.save", side_effect=OperationalError("down")
+    )
+    fetch("https://example.com")
+    assert ("kiss_cache.tasks", 30, "Unable to save the fetch log: down") in (
+        caplog.record_tuples
+    )
+
+
+def test_expire_fetch_logs(db, settings):
+    now = timezone.now()
+    for days in (1, settings.FETCH_LOG_RETENTION_DAYS + 1):
+        FetchLog.objects.create(
+            started_at=now - timedelta(days=days),
+            origin="example.com",
+            size=1,
+            duration=1,
+            attempts=1,
+            status_code=200,
+        )
+    expire()
+    assert FetchLog.objects.count() == 1
+    assert FetchLog.objects.get().started_at == now - timedelta(days=1)

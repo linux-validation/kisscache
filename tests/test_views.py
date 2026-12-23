@@ -7,6 +7,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+from datetime import timedelta
 import json
 
 from django.http import FileResponse, HttpResponse, JsonResponse
@@ -15,7 +16,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from kiss_cache.__about__ import __version__
-from kiss_cache.models import Resource, Statistic
+from kiss_cache.models import FetchLog, Resource, Statistic
 
 
 def test_index(client):
@@ -468,3 +469,65 @@ def test_api_fetch_scheduled_timeout(client, db, mocker, settings):
     assert ret.status_code == 503
     assert ret["Retry-After"] == "10"
     assert Resource.objects.get(url=URL).state == Resource.STATE_SCHEDULED
+
+
+def fetch_logs(now):
+    MiB = 1024 * 1024
+    for hours, origin, size, duration, status in [
+        (1, "a.example.com", 100 * MiB, 10, 200),
+        (2, "a.example.com", 100 * MiB, 20, 200),
+        (3, "a.example.com", 100 * MiB, 5, 200),
+        (4, "a.example.com", 1 * MiB, 1, 200),
+        (5, "a.example.com", 0, 1, 502),
+        (6, "b.example.com", 50 * MiB, 1, 200),
+        (24 * 20, "c.example.com", 50 * MiB, 1, 200),
+    ]:
+        FetchLog.objects.create(
+            started_at=now - timedelta(hours=hours),
+            origin=origin,
+            size=size,
+            duration=duration,
+            attempts=1,
+            status_code=status,
+        )
+
+
+def test_api_stats_speeds(client, db):
+    now = timezone.now()
+    fetch_logs(now)
+    ret = client.get(reverse("api.stats.speeds"))
+    assert ret.status_code == 200
+    data = ret.json()
+    assert data["days"] == 14
+    assert data["unit"] == "MiB/s"
+    assert list(data["origins"]) == ["a.example.com", "b.example.com"]
+    a = data["origins"]["a.example.com"]
+    assert a["fetches"] == 5
+    assert a["failures"] == 1
+    assert a["bytes"] == 301 * 1024 * 1024
+    assert a["count"] == 3
+    assert (a["p10"], a["median"], a["p90"]) == (6.0, 10.0, 18.0)
+    assert sum(s["count"] for s in a["by_day"].values()) == 3
+    assert data["origins"]["b.example.com"]["median"] == 50.0
+
+    assert (
+        "c.example.com"
+        in client.get(f"{reverse('api.stats.speeds')}?days=30").json()["origins"]
+    )
+    assert client.get(f"{reverse('api.stats.speeds')}?days=x").json()["days"] == 14
+    assert client.get(f"{reverse('api.stats.speeds')}?days=0").json()["days"] == 1
+    assert client.get(f"{reverse('api.stats.speeds')}?days=999").json()["days"] == 90
+    assert client.post(reverse("api.stats.speeds")).status_code == 405
+
+
+def test_speeds(client, db):
+    ret = client.get(reverse("statistics.speeds"))
+    assert ret.status_code == 200
+    assert b"No downloads in this period." in ret.content
+
+    fetch_logs(timezone.now())
+    ret = client.get(reverse("statistics.speeds"))
+    assert ret.status_code == 200
+    assert ret.templates[0].name == "kiss_cache/speeds.html"
+    assert b'id="aexamplecom"' in ret.content
+    assert b"width: 20%" in ret.content
