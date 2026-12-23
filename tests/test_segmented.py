@@ -384,25 +384,34 @@ def test_fetch_segmented_connection_refused(db, segmented, server, mocker):
     assert not [c for c in sleep.call_args_list if c.args == (5,)]
 
 
-def test_fetch_segmented_stalled_range(db, segmented, server):
+@pytest.mark.parametrize("first", [True, False])
+def test_fetch_segmented_stalled_range(db, segmented, server, first):
     # A range that sends its headers and then nothing hits the range read
-    # timeout, well before the stall ends, and is requested again
+    # timeout, well before the stall ends, and is requested again. The body of
+    # the initial GET is not used, so a stall there does not matter.
     segmented.DOWNLOAD_TIMEOUT = 60
     segmented.DOWNLOAD_RANGE_READ_TIMEOUT = 0.5
     stalled = [False]
 
     def hook(handler, rng):
-        if rng and rng != "bytes=0-0" and not stalled[0]:
-            stalled[0] = True
-            first, last = (int(v) for v in rng[6:].split("-"))
+        # first: the initial GET sends its headers then stalls; otherwise the
+        # first range request does
+        if stalled[0] or rng == "bytes=0-0" or (rng is None) != first:
+            return False
+        stalled[0] = True
+        begin, last = 0, len(DATA) - 1
+        if rng:
+            begin, last = (int(v) for v in rng[6:].split("-"))
             handler.send_response(206)
-            handler.send_header("Content-Length", str(last - first + 1))
-            handler.send_header("Content-Range", f"bytes {first}-{last}/{len(DATA)}")
-            handler.end_headers()
-            handler.wfile.flush()
-            time.sleep(12)
-            return True
-        return False
+            handler.send_header("Content-Range", f"bytes {begin}-{last}/{len(DATA)}")
+        else:
+            handler.send_response(200)
+        handler.send_header("Content-Length", str(last - begin + 1))
+        handler.send_header("ETag", ETAG)
+        handler.end_headers()
+        handler.wfile.flush()
+        time.sleep(12)
+        return True
 
     server.hook = hook
     res = Resource.objects.create(url=server.url)
