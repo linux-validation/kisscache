@@ -124,12 +124,17 @@ def fetch_segmented(res, first_req, headers, validator, workers):
                 return
             try:
                 if req is None:
-                    req = session.get(
-                        res.url,
-                        stream=True,
-                        headers=range_headers(headers, validator, offset, end - 1),
-                        timeout=settings.DOWNLOAD_TIMEOUT,
-                    )
+                    try:
+                        req = session.get(
+                            res.url,
+                            stream=True,
+                            headers=range_headers(headers, validator, offset, end - 1),
+                            timeout=settings.DOWNLOAD_TIMEOUT,
+                        )
+                    except requests.RequestException as exc:
+                        # Already retried by urllib3: fail like a single
+                        # stream would rather than hammer the remote again
+                        raise RangeError(f"range {offset}-{end - 1}: {exc}") from exc
                     # A 200 means the remote changed (If-Range) or ignores ranges
                     if req.status_code != 206 or content_range(req) != (
                         offset,
