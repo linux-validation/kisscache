@@ -74,6 +74,12 @@ RESOURCE_SCHEDULED_TIMEOUT = 3600
 # as failed by expire()
 RESOURCE_DOWNLOADING_TIMEOUT = 3600
 
+# Keep the log of origin downloads (speed, size, status) for N days
+FETCH_LOG_RETENTION_DAYS = 90
+# Downloads smaller than this are left out of the speed statistics: they end
+# before the connection reaches its full speed
+FETCH_STATS_MIN_SIZE = 10 * 1024 * 1024
+
 # Use the apache2 xsendfile module
 USE_XSENDFILE = True
 # xsendfile backend ("nginx" or "apache2")

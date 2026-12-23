@@ -14,6 +14,7 @@ import json
 import pathlib
 import time
 import re
+from urllib.parse import urlsplit
 
 from django.db import models
 from django.db.models import F
@@ -249,3 +250,41 @@ class Mirror(models.Model):
     def match_url(self, url):
         """Checks if a URL matches this mirror's pattern."""
         return re.match(self.url_pattern, url) is not None
+
+
+class FetchLog(models.Model):
+    """
+    One row per download from an origin, kept after the resource itself is
+    removed, to follow origin and network speed over time.
+    """
+
+    started_at = models.DateTimeField(db_index=True)
+    # Host and first path segment of the url: never the query string
+    origin = models.CharField(max_length=255)
+    size = models.BigIntegerField(default=0)
+    # Seconds, for the whole task including retries
+    duration = models.FloatField(default=0)
+    # Seconds until the first response headers
+    first_byte = models.FloatField(blank=True, null=True)
+    attempts = models.IntegerField(default=0)
+    status_code = models.IntegerField(default=0)
+
+    def __str__(self):
+        return f"{self.origin} {self.started_at:%Y-%m-%d %H:%M} {self.status_code}"
+
+    @property
+    def speed(self):
+        """Average speed in MiB/s"""
+        if self.duration <= 0:
+            return 0.0
+        return self.size / (1024 * 1024) / self.duration
+
+    @staticmethod
+    def origin_of(url):
+        parts = urlsplit(url)
+        segments = [s for s in parts.path.split("/") if s]
+        # Keep the first path segment only when it is a directory, so that
+        # file names are not stored
+        if len(segments) > 1:
+            return f"{parts.hostname}/{segments[0]}"[:255]
+        return (parts.hostname or "")[:255]

@@ -11,7 +11,7 @@
 import pytest
 import time
 
-from kiss_cache.models import Resource, Mirror
+from kiss_cache.models import FetchLog, Resource, Mirror
 
 
 def test_resource_parse_ttl():
@@ -319,3 +319,18 @@ def test_mirror_creation_without_pattern():
     )
 
     assert mirror.mirrors == ""
+
+
+def test_fetchlog_origin_of():
+    assert FetchLog.origin_of("https://example.com") == "example.com"
+    assert FetchLog.origin_of("https://example.com/file.img") == "example.com"
+    assert (
+        FetchLog.origin_of("https://example.com:8443/artifacts/a/b.img?token=x")
+        == "example.com/artifacts"
+    )
+    assert FetchLog.origin_of("not a url") == ""
+
+
+def test_fetchlog_speed():
+    assert FetchLog(size=10 * 1024 * 1024, duration=2).speed == 5.0
+    assert FetchLog(size=10, duration=0).speed == 0.0

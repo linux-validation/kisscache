@@ -18,12 +18,12 @@ from celery import shared_task
 from celery.utils.log import get_task_logger
 
 from django.conf import settings
-from django.db import OperationalError
+from django.db import DatabaseError, OperationalError
 from django.template.defaultfilters import filesizeformat
 from django.utils import timezone
 
 from kiss_cache.__about__ import __version__
-from kiss_cache.models import Resource, Statistic
+from kiss_cache.models import FetchLog, Resource, Statistic
 from kiss_cache.utils import requests_retry
 
 # Setup the loggers
@@ -53,6 +53,50 @@ def fetch(self, url, extra_headers=None):
         LOG.error("Unable to reach the database for '%s'", url)
         raise self.retry(exc=exc, countdown=5, max_retries=12)
 
+    stats = {"attempts": 0, "first_byte": None}
+    started_at = timezone.now()
+    start = time.time()
+    try:
+        download(res, url, extra_headers, stats)
+    finally:
+        log_fetch(res, started_at, time.time() - start, stats)
+
+
+def log_fetch(res, started_at, duration, stats):
+    """Log and store the outcome of one download from the origin"""
+    with contextlib.suppress(Resource.DoesNotExist):
+        res.refresh_from_db()
+    try:
+        size = pathlib.Path(res.fullpath).stat().st_size
+    except OSError:
+        size = 0
+    entry = FetchLog(
+        started_at=started_at,
+        origin=FetchLog.origin_of(res.url),
+        size=size,
+        duration=round(duration, 2),
+        first_byte=stats["first_byte"],
+        attempts=stats["attempts"],
+        status_code=res.status_code,
+    )
+    LOG.info(
+        "fetch origin=%s status=%d size=%d duration=%.2f first_byte=%s attempts=%d speed=%.2f",
+        entry.origin,
+        entry.status_code,
+        entry.size,
+        entry.duration,
+        "-" if entry.first_byte is None else f"{entry.first_byte:.2f}",
+        entry.attempts,
+        entry.speed,
+    )
+    try:
+        entry.save()
+    except DatabaseError as exc:
+        LOG.warning("Unable to save the fetch log: %s", exc)
+
+
+def download(res, url, extra_headers, stats):
+    """Download res from the origin, updating stats (attempts, first_byte)"""
     # Create the directory
     try:
         base = pathlib.Path(settings.DOWNLOAD_PATH)
@@ -87,12 +131,16 @@ def fetch(self, url, extra_headers=None):
                     headers["Range"] = f"bytes={size}-"
 
                 headers = {**headers, **extra_headers}
+                stats["attempts"] += 1
+                sent = time.time()
                 req = requests_retry().get(
                     res.url,
                     stream=True,
                     headers=headers,
                     timeout=settings.DOWNLOAD_TIMEOUT,
                 )
+                if stats["first_byte"] is None:
+                    stats["first_byte"] = round(time.time() - sent, 2)
             except requests.RequestException as exc:
                 LOG.error("Unable to connect to '%s'", url)
                 LOG.exception(exc)
@@ -297,4 +345,7 @@ def expire():
                 LOG.info("* No more resources to clean")
                 break
     LOG.info("* Usage: %s", filesizeformat(Resource.total_size()))
+
+    limit = timezone.now() - timedelta(days=settings.FETCH_LOG_RETENTION_DAYS)
+    FetchLog.objects.filter(started_at__lt=limit).delete()
     LOG.info("done")

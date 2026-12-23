@@ -1,0 +1,59 @@
+{% extends 'kiss_cache/base.html' %}
+
+{% block title %} - Download speeds{% endblock %}
+
+{% block nav_statistics %}active{% endblock %}
+
+{% block body %}
+<div class="row">
+  <div class="col">
+    <h2>Download speeds</h2>
+    <p>Speed of the downloads from each origin over the last {{ data.days }} day{{ data.days|pluralize }}, in MiB/s. Downloads smaller than {{ data.min_size|filesizeformat }} are not counted in the speeds. Times are in UTC.
+    {% for d in days_choices %}<a class="badge badge-pill {% if d == data.days %}badge-dark{% else %}badge-light{% endif %}" href="?days={{ d }}">{{ d }}d</a> {% endfor %}
+    <a href="{% url 'api.stats.speeds' %}?days={{ data.days }}">JSON</a></p>
+
+    <table class="table table-sm">
+      <thead class="thead-light">
+        <tr><th>Origin</th><th>Downloads</th><th>Failures</th><th>Downloaded</th><th>p10</th><th>Median</th><th>p90</th></tr>
+      </thead>
+      <tbody>
+        {% for origin, o in data.origins.items %}
+        <tr>
+          <td><a href="#{{ origin|slugify }}">{{ origin }}</a></td>
+          <td>{{ o.fetches }}</td>
+          <td>{% if o.failures %}<span class="badge badge-pill badge-danger">{{ o.failures }}</span>{% else %}0{% endif %}</td>
+          <td>{{ o.bytes|filesizeformat }}</td>
+          <td>{{ o.p10|default_if_none:"-" }}</td>
+          <td><strong>{{ o.median|default_if_none:"-" }}</strong></td>
+          <td>{{ o.p90|default_if_none:"-" }}</td>
+        </tr>
+        {% empty %}
+        <tr><td colspan="7">No downloads in this period.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+
+    {% for origin, o in data.origins.items %}{% if o.count %}
+    <h3 id="{{ origin|slugify }}">{{ origin }}</h3>
+    <div class="row">
+      {% for title, group in o.items %}{% if title == "by_day" or title == "by_hour" %}
+      <div class="col-md-6">
+        <h5>{% if title == "by_day" %}By day{% else %}By hour of day{% endif %}</h5>
+        <table class="table table-sm">
+          <thead class="thead-light"><tr><th>{% if title == "by_day" %}Day{% else %}Hour{% endif %}</th><th>n</th><th>p10</th><th>Median</th><th>p90</th><th style="width: 40%"></th></tr></thead>
+          <tbody>
+            {% for key, s in group.items %}
+            <tr>
+              <td>{{ key }}</td><td>{{ s.count }}</td><td>{{ s.p10 }}</td><td><strong>{{ s.median }}</strong></td><td>{{ s.p90 }}</td>
+              <td><div class="progress"><div class="progress-bar" role="progressbar" style="width: {{ s.width }}%"></div></div></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% endif %}{% endfor %}
+    </div>
+    {% endif %}{% endfor %}
+  </div>
+</div>
+{% endblock body %}
