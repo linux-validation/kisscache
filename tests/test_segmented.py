@@ -1,0 +1,298 @@
+# vim: set ts=4
+#
+# SPDX-License-Identifier: MIT
+
+import hashlib
+import http.server
+import os
+import re
+import threading
+import time
+
+import types
+
+import pytest
+
+from kiss_cache.models import Resource
+from kiss_cache.tasks import fetch, segments_count
+
+DATA = os.urandom(1024 * 1024 + 123)
+ETAG = '"v1"'
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        srv = self.server
+        rng = self.headers.get("Range")
+        srv.requests.append((rng, self.headers.get("If-Range")))
+        first, last = 0, len(DATA) - 1
+        status = 200
+        m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng or "")
+        use_range = m and not srv.ignore_range
+        if use_range and srv.changed and self.headers.get("If-Range") != srv.etag:
+            use_range = False
+        if use_range:
+            status = 206
+            first = int(m.group(1))
+            if m.group(2):
+                last = min(int(m.group(2)), last)
+        body = DATA[first : last + 1]
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("ETag", srv.etag)
+        if status == 206:
+            cr_first = first + srv.shift
+            self.send_header(
+                "Content-Range", f"bytes {cr_first}-{last + srv.shift}/{len(DATA)}"
+            )
+        self.end_headers()
+        # Drop the connection half way, once, for a range starting at drop_at
+        # or for the plain GET
+        drop = srv.drop_at is not None and status == 206 and first == srv.drop_at
+        drop_full = srv.drop_full and rng is None
+        if drop or drop_full:
+            srv.drop_at = None
+            srv.drop_full = False
+            self.wfile.write(body[: len(body) // 2])
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        for i in range(0, len(body), 64 * 1024):
+            self.wfile.write(body[i : i + 64 * 1024])
+            if srv.delay:
+                time.sleep(srv.delay)
+
+
+class Server(http.server.ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # KissCache closes the first response early on purpose
+        pass
+
+
+@pytest.fixture
+def server():
+    srv = Server(("127.0.0.1", 0), Handler)
+    srv.daemon_threads = True
+    srv.requests = []
+    srv.ignore_range = False
+    srv.changed = False
+    srv.etag = ETAG
+    srv.shift = 0
+    srv.drop_at = None
+    srv.drop_full = False
+    srv.delay = 0
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    srv.url = f"http://127.0.0.1:{srv.server_address[1]}/image.bin"
+    yield srv
+    srv.shutdown()
+    srv.server_close()
+
+
+@pytest.fixture
+def segmented(settings, tmpdir, mocker):
+    settings.DOWNLOAD_PATH = str(tmpdir)
+    settings.DOWNLOAD_CONCURRENCY = 4
+    settings.DOWNLOAD_SEGMENTED_MIN_SIZE = 256 * 1024
+    settings.DOWNLOAD_MIN_SEGMENT_SIZE = 64 * 1024
+    settings.DOWNLOAD_WATERMARK_INTERVAL = 0.05
+    settings.DOWNLOAD_RETRY = 0
+    # No retry delay, without slowing down the test server
+    mocker.patch(
+        "kiss_cache.tasks.time",
+        types.SimpleNamespace(time=time.time, sleep=lambda s: None),
+    )
+    return settings
+
+
+def ranges(srv):
+    return [r for r, _ in srv.requests if r]
+
+
+def digest(res):
+    with res.open("rb") as f_in:
+        return hashlib.sha256(f_in.read()).hexdigest()
+
+
+def test_segments_count(settings):
+    settings.DOWNLOAD_CONCURRENCY = 8
+    settings.DOWNLOAD_SEGMENTED_MIN_SIZE = 64 * 1024 * 1024
+    settings.DOWNLOAD_MIN_SEGMENT_SIZE = 16 * 1024 * 1024
+    assert segments_count(None) == 1
+    assert segments_count(64 * 1024 * 1024 - 1) == 1
+    assert segments_count(64 * 1024 * 1024) == 4
+    assert segments_count(1024 * 1024 * 1024) == 8
+    settings.DOWNLOAD_CONCURRENCY = 1
+    assert segments_count(1024 * 1024 * 1024) == 1
+
+
+def test_fetch_segmented(db, segmented, server):
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.state == Resource.STATE_FINISHED
+    assert res.status_code == 200
+    assert res.content_length == len(DATA)
+    assert res.downloaded_bytes == len(DATA)
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+    # One plain GET, the probe, then the remaining ranges, all with If-Range
+    assert server.requests[0] == (None, None)
+    assert server.requests[1] == ("bytes=0-0", ETAG)
+    assert len(ranges(server)) > 4
+    assert all(ifr == ETAG for r, ifr in server.requests[1:])
+
+
+def test_fetch_segmented_retry(db, segmented, server):
+    # 4 connections, 16 ranges
+    chunk = -(-len(DATA) // 16)
+    server.drop_at = 4 * chunk
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+    # The interrupted range is requested again, up to the same end
+    last = 5 * chunk - 1
+    again = [r for r in ranges(server) if r.endswith(f"-{last}")]
+    assert len(again) == 2
+
+
+def test_fetch_no_range_support(db, segmented, server):
+    server.ignore_range = True
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes is None
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+    assert ranges(server) == ["bytes=0-0"]
+
+
+def test_fetch_small_resource(db, segmented, server):
+    segmented.DOWNLOAD_SEGMENTED_MIN_SIZE = len(DATA) + 1
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes is None
+    assert ranges(server) == []
+
+
+def test_fetch_segmented_disabled(db, segmented, server):
+    segmented.DOWNLOAD_CONCURRENCY = 1
+    Resource.objects.create(url=server.url)
+    fetch(server.url)
+    assert ranges(server) == []
+
+
+def test_fetch_segmented_changed(db, segmented, server):
+    # The remote changes after the probe: If-Range gets a full 200 back
+    res = Resource.objects.create(url=server.url)
+    orig = Handler.do_GET
+
+    def do_GET(self):
+        if len(self.server.requests) >= 2:
+            self.server.changed = True
+            self.server.etag = '"v2"'
+        orig(self)
+
+    Handler.do_GET = do_GET
+    try:
+        fetch(server.url)
+    finally:
+        Handler.do_GET = orig
+    res.refresh_from_db()
+    assert res.state == Resource.STATE_FINISHED
+    assert res.status_code == 502
+    assert res.downloaded_bytes < len(DATA)
+
+
+def test_fetch_segmented_wrong_content_range(db, segmented, server):
+    res = Resource.objects.create(url=server.url)
+    orig = Handler.do_GET
+
+    def do_GET(self):
+        # Good probe, then ranges that do not start where they were asked
+        self.server.shift = 1 if len(self.server.requests) >= 2 else 0
+        orig(self)
+
+    Handler.do_GET = do_GET
+    try:
+        fetch(server.url)
+    finally:
+        Handler.do_GET = orig
+    res.refresh_from_db()
+    assert res.status_code == 502
+
+
+def test_stream_while_segmented(transactional_db, segmented, server):
+    # A client streaming the resource during a segmented download gets the
+    # bytes in order, never the holes still being filled
+    server.delay = 0.3
+    res = Resource.objects.create(url=server.url)
+    t = threading.Thread(target=fetch, args=(server.url,))
+    t.start()
+    deadline = time.monotonic() + 10
+    while res.state == Resource.STATE_SCHEDULED and time.monotonic() < deadline:
+        time.sleep(0.01)
+        res.refresh_from_db()
+    assert res.state == Resource.STATE_DOWNLOADING
+    assert res.downloaded_bytes is not None
+    chunks = list(res.stream())
+    t.join()
+    assert len(chunks) > 1
+    assert (
+        hashlib.sha256(b"".join(chunks)).hexdigest() == hashlib.sha256(DATA).hexdigest()
+    )
+
+
+def test_fetch_resume(db, segmented, server):
+    segmented.DOWNLOAD_CONCURRENCY = 1
+    server.drop_full = True
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 200
+    assert res.downloaded_bytes is None
+    assert digest(res) == hashlib.sha256(DATA).hexdigest()
+    assert len(server.requests) == 2
+    rng, ifr = server.requests[1]
+    assert re.fullmatch(r"bytes=\d+-", rng)
+    assert ifr == ETAG
+
+
+def test_fetch_resume_changed(db, segmented, server):
+    # The remote changed before the resume: If-Range gets a full 200 back
+    segmented.DOWNLOAD_CONCURRENCY = 1
+    server.drop_full = True
+    server.changed = True
+    server.etag = '"v2"'
+    orig = Handler.do_GET
+
+    def do_GET(self):
+        orig(self)
+        self.server.etag = '"v3"'
+
+    Handler.do_GET = do_GET
+    try:
+        res = Resource.objects.create(url=server.url)
+        fetch(server.url)
+    finally:
+        Handler.do_GET = orig
+    res.refresh_from_db()
+    assert res.status_code == 502
+
+
+def test_fetch_resume_wrong_content_range(db, segmented, server):
+    segmented.DOWNLOAD_CONCURRENCY = 1
+    server.drop_full = True
+    server.shift = 1
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.status_code == 502

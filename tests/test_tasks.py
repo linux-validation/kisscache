@@ -459,7 +459,12 @@ def test_fetch_log(db, mocker, settings, tmpdir):
 
     responses = [
         Response(200, {"Content-Length": 10}, [b"hello"], True),
-        Response(206, {"Content-Length": 5}, [b" worl"], False),
+        Response(
+            206,
+            {"Content-Length": 5, "Content-Range": "bytes 5-9/10"},
+            [b" worl"],
+            False,
+        ),
     ]
 
     class RequestRetry:

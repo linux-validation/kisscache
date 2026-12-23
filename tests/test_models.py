@@ -334,3 +334,40 @@ def test_fetchlog_origin_of():
 def test_fetchlog_speed():
     assert FetchLog(size=10 * 1024 * 1024, duration=2).speed == 5.0
     assert FetchLog(size=10, duration=0).speed == 0.0
+
+
+def test_resource_stream_watermark(db, monkeypatch, settings, tmpdir):
+    monkeypatch.setattr(time, "sleep", lambda d: d)
+
+    # A segmented download writes out of order: only the contiguous prefix,
+    # downloaded_bytes, is streamed
+    settings.DOWNLOAD_PATH = str(tmpdir)
+    res = Resource.objects.create(
+        url="https://example.com/kernel",
+        content_length=11,
+        downloaded_bytes=0,
+        state=Resource.STATE_DOWNLOADING,
+    )
+    (tmpdir / "76").mkdir()
+    with (
+        tmpdir / "76/66828e5a43fe3e8c06c2e62ad216cc354c91da92f093d6d8a7c3dc9d1baa82"
+    ).open("wb") as f_out:
+        f_out.write(b"hel")
+        f_out.seek(6)
+        f_out.write(b"world")
+        f_out.flush()
+        Resource.objects.filter(pk=res.pk).update(downloaded_bytes=3)
+        res.refresh_from_db()
+        it = res.stream()
+        assert next(it) == b"hel"
+
+        f_out.seek(3)
+        f_out.write(b"lo ")
+        f_out.flush()
+        Resource.objects.filter(pk=res.pk).update(
+            downloaded_bytes=11, state=Resource.STATE_FINISHED, status_code=200
+        )
+        assert next(it) == b"lo world"
+    with pytest.raises(StopIteration):
+        next(it)
+    assert res.progress() == 100
