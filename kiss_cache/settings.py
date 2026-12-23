@@ -34,6 +34,10 @@ DOWNLOAD_SEGMENTED_MIN_SIZE = 64 * 1024 * 1024
 # A resource is split into at most content_length // DOWNLOAD_MIN_SEGMENT_SIZE
 # connections
 DOWNLOAD_MIN_SEGMENT_SIZE = 16 * 1024 * 1024
+# Read timeout (in seconds) of a range request. A stalled range holds back
+# every streaming client, so keep it below the reverse proxy read timeout: the
+# range is then requested again before the proxy gives up on the client.
+DOWNLOAD_RANGE_READ_TIMEOUT = 30
 # Interval (in seconds) at which the contiguous download watermark is persisted
 # so that streaming clients can follow the download progress.
 DOWNLOAD_WATERMARK_INTERVAL = 1
