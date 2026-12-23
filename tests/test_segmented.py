@@ -385,9 +385,10 @@ def test_fetch_segmented_connection_refused(db, segmented, server, mocker):
 
 
 def test_fetch_segmented_stalled_range(db, segmented, server):
-    # A range that sends its headers and then nothing hits the read timeout
-    # and is requested again
-    segmented.DOWNLOAD_TIMEOUT = 0.5
+    # A range that sends its headers and then nothing hits the range read
+    # timeout, well before the stall ends, and is requested again
+    segmented.DOWNLOAD_TIMEOUT = 60
+    segmented.DOWNLOAD_RANGE_READ_TIMEOUT = 0.5
     stalled = [False]
 
     def hook(handler, rng):
@@ -399,13 +400,15 @@ def test_fetch_segmented_stalled_range(db, segmented, server):
             handler.send_header("Content-Range", f"bytes {first}-{last}/{len(DATA)}")
             handler.end_headers()
             handler.wfile.flush()
-            time.sleep(2)
+            time.sleep(12)
             return True
         return False
 
     server.hook = hook
     res = Resource.objects.create(url=server.url)
+    start = time.monotonic()
     fetch(server.url)
+    assert time.monotonic() - start < 10
     res.refresh_from_db()
     assert res.status_code == 200
     assert digest(res) == hashlib.sha256(DATA).hexdigest()

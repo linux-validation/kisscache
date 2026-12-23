@@ -128,7 +128,10 @@ def fetch_segmented(res, first_req, headers, validator, workers):
                             res.url,
                             stream=True,
                             headers=range_headers(headers, validator, offset, end - 1),
-                            timeout=settings.DOWNLOAD_TIMEOUT,
+                            timeout=(
+                                settings.DOWNLOAD_TIMEOUT,
+                                settings.DOWNLOAD_RANGE_READ_TIMEOUT,
+                            ),
                         )
                     except requests.RequestException as exc:
                         # Already retried by urllib3: fail like a single
