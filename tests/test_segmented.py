@@ -13,6 +13,7 @@ import time
 import types
 
 import pytest
+import requests
 
 from kiss_cache.models import Resource
 from kiss_cache.tasks import fetch, segments_count
@@ -357,6 +358,30 @@ def test_fetch_segmented_persistent_error(db, segmented, server, status):
     assert res.state == Resource.STATE_FINISHED
     assert res.status_code in (502, 504)
     assert res.downloaded_bytes < len(DATA)
+    # Each range request is only retried by urllib3, not again on top
+    workers = segments_count(len(DATA))
+    assert len(ranges(server)) - 1 <= workers * (segmented.DOWNLOAD_RETRY + 1)
+
+
+def test_fetch_segmented_connection_refused(db, segmented, server, mocker):
+    # The remote goes away after the first GET: fail without retrying ranges
+    segmented.RESOURCE_PARTIAL_DOWLOAD_RETRIES = 5
+    sleep = mocker.patch("kiss_cache.tasks.time.sleep")
+    real_get = requests.Session.get
+
+    def get(self, url, **kwargs):
+        rng = kwargs.get("headers", {}).get("Range")
+        if rng and rng != "bytes=0-0":
+            raise requests.ConnectionError("refused")
+        return real_get(self, url, **kwargs)
+
+    mocker.patch.object(requests.Session, "get", get)
+    res = Resource.objects.create(url=server.url)
+    fetch(server.url)
+    res.refresh_from_db()
+    assert res.state == Resource.STATE_FINISHED
+    assert res.status_code in (502, 504)
+    assert not [c for c in sleep.call_args_list if c.args == (5,)]
 
 
 def test_fetch_segmented_stalled_range(db, segmented, server):
