@@ -102,17 +102,19 @@ def fetch_segmented(res, first_req, headers, validator, workers):
     The resource is split into ranges handed out in order to the workers, so the
     contiguous prefix grows steadily. It is persisted as res.downloaded_bytes
     for streaming clients, which never read past it. first_req, the response to
-    the initial GET, is used for the first range. Returns the downloaded size.
+    the initial GET, is closed: the first range is requested like the others so
+    that it gets the same read timeout. Returns the downloaded size.
     """
     length = res.content_length
     chunk = max(settings.DOWNLOAD_MIN_SEGMENT_SIZE, -(-length // (workers * 4)))
     ranges = [(s, min(s + chunk, length)) for s in range(0, length, chunk)]
     done = [0] * len(ranges)
-    todo = list(range(1, len(ranges)))
+    todo = list(range(len(ranges)))
     lock = threading.Lock()
     stop = threading.Event()
     errors = []
 
+    first_req.close()
     fd = os.open(res.fullpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
 
     def fetch_range(session, index, req):
@@ -178,11 +180,9 @@ def fetch_segmented(res, first_req, headers, validator, workers):
                 )
                 time.sleep(5)
 
-    def worker(req=None):
+    def worker():
         session = requests_retry()
         try:
-            if req is not None:
-                fetch_range(session, 0, req)
             while not stop.is_set():
                 with lock:
                     if not todo:
@@ -193,8 +193,7 @@ def fetch_segmented(res, first_req, headers, validator, workers):
             errors.append(exc)
             stop.set()
         finally:
-            if req is not None:
-                req.close()
+            session.close()
 
     def watermark():
         mark = 0
@@ -210,10 +209,7 @@ def fetch_segmented(res, first_req, headers, validator, workers):
         downloaded_bytes=0, state=Resource.STATE_DOWNLOADING
     )
     start = time.time()
-    threads = [
-        threading.Thread(target=worker, args=(first_req if i == 0 else None,))
-        for i in range(workers)
-    ]
+    threads = [threading.Thread(target=worker) for i in range(workers)]
     try:
         for t in threads:
             t.start()
