@@ -36,6 +36,10 @@ class Resource(models.Model):
     # resource with its own cached file. Only a hash of the headers is stored,
     # never the credentials themselves. An empty string means "no headers".
     headers_hash = models.CharField(max_length=64, default="", blank=True)
+    # Segmented downloads write the file out of order. This is the length of
+    # the contiguous prefix already written, the only part safe to stream.
+    # None for plain downloads, where the file only ever grows in order.
+    downloaded_bytes = models.BigIntegerField(blank=True, null=True)
 
     STATE_SCHEDULED, STATE_DOWNLOADING, STATE_FINISHED = range(3)
     STATE_CHOICES = (
@@ -127,14 +131,25 @@ class Resource(models.Model):
         size = 0
         with contextlib.suppress(Exception):
             size = (pathlib.Path(settings.DOWNLOAD_PATH) / self.path).stat().st_size
+        if self.downloaded_bytes is not None:
+            size = self.downloaded_bytes
         max_size = self.content_length
         with contextlib.suppress(Exception):
             return int(size / max_size * 100)
         return "??"
 
-    def open(self, mode):
+    def open(self, mode, buffering=-1):
         """Open the underlying file and return the file object"""
-        return (pathlib.Path(settings.DOWNLOAD_PATH) / self.path).open(mode)
+        return (pathlib.Path(settings.DOWNLOAD_PATH) / self.path).open(
+            mode, buffering=buffering
+        )
+
+    def _read(self, f_in, offset):
+        """Read the next data available to stream, starting at offset"""
+        if self.downloaded_bytes is None:
+            return f_in.read()
+        # Never read past the contiguous prefix: the rest may still be holes
+        return f_in.read(max(0, min(self.downloaded_bytes - offset, 16 * 1024 * 1024)))
 
     def stream(self):
         """
@@ -151,14 +166,15 @@ class Resource(models.Model):
 
         # The underlying file is opened. Even if the resource is removed, the
         # file won't be removed by the OS until the file descriptor is removed.
-        with self.open("rb") as f_in:
+        # Unbuffered: a read-ahead could pick up holes past downloaded_bytes
+        with self.open("rb", buffering=0) as f_in:
             while self.state != Resource.STATE_FINISHED:
                 # Send as most data as possible
-                data = f_in.read()
+                data = self._read(f_in, current_length)
                 while data:
                     current_length += len(data)
                     yield data
-                    data = f_in.read()
+                    data = self._read(f_in, current_length)
 
                 # Refresh from database
                 try:
@@ -171,11 +187,11 @@ class Resource(models.Model):
                     deleted = True
 
             # Send the remaining data
-            data = f_in.read()
+            data = self._read(f_in, current_length)
             while data:
                 current_length += len(data)
                 yield data
-                data = f_in.read()
+                data = self._read(f_in, current_length)
 
             # Check the length of the content
             if self.content_length:

@@ -25,6 +25,19 @@ DOWNLOAD_PATH = "/var/cache/kiss-cache"
 # Download 1kB by 1kB
 DOWNLOAD_CHUNK_SIZE = 1024
 
+# Number of parallel range requests used to download a large resource. Only
+# used when the remote server answers a range probe with a valid 206. Set to 1
+# to disable segmented downloads.
+DOWNLOAD_CONCURRENCY = 1
+# Resources smaller than this are always downloaded over a single connection
+DOWNLOAD_SEGMENTED_MIN_SIZE = 64 * 1024 * 1024
+# A resource is split into at most content_length // DOWNLOAD_MIN_SEGMENT_SIZE
+# connections
+DOWNLOAD_MIN_SEGMENT_SIZE = 16 * 1024 * 1024
+# Interval (in seconds) at which the contiguous download watermark is persisted
+# so that streaming clients can follow the download progress.
+DOWNLOAD_WATERMARK_INTERVAL = 1
+
 # By default, keep the resources for 10 days
 DEFAULT_TTL = "10d"
 
