@@ -1,0 +1,35 @@
+permissions:
+    contents: read
+    checks: write
+    id-token: write
+
+name: Run all KissCache tests
+on: [workflow_dispatch, push, pull_request]
+jobs:
+  run-analyze:
+    strategy:
+      fail-fast: false
+      matrix:
+        analyze: [black, pylint]
+    uses: ./.github/workflows/generic-analyze-job.yml
+    with:
+      analyze: ${{ matrix.analyze }}  
+  run-test:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/astral-sh/uv:0.11-python3.13-trixie-slim
+      env:
+        UV_LINK_MODE: copy
+    steps:
+      - run: apt-get update -qq && apt-get install --no-install-recommends -y git
+      - name: checkout repo
+        uses: actions/checkout@v6
+      - run: git config --global --add safe.directory $PWD
+      - run: uv sync --frozen --group dev
+      - run: uv run pytest -v --junitxml=kiss_cache.xml --cov=kiss_cache --cov-report=html --cov-report=term --cov-fail-under=92 tests/
+      - name: Publish Test Report
+        uses: mikepenz/action-junit-report@v5
+        if: success() || failure() # always run even if the previous step fails
+        with:
+          report_paths: "kiss_cache.xml"
+
